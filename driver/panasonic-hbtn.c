@@ -6,137 +6,108 @@
  *
  *  This program is free software; you can redistribute it and/or modify
  *  it under the terms of the GNU General Public License version 2 as
- *  publicshed by the Free Software Foundation.
+ *  published by the Free Software Foundation.
  *
  *  This program is distributed in the hope that it will be useful,
  *  but WITHOUT ANY WARRANTY; without even the implied warranty of
  *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  *  GNU General Public License for more details.
  *
- *  You should have received a copy of the GNU General Public License
- *  along with this program; if not, write to the Free Software
- *  Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307  USA
- *
- *  --- Patched 2026-07 for modern (6.x) kernels by mjdeiter ---
+ *  --- Patched 2026-07 for 6.x kernels by mjdeiter ---
  *  Original source: https://github.com/hevz/panasonic-hbtn
- *  Two API changes were required:
- *    1. acpi_driver.ops.remove changed signature from
- *       "int remove(struct acpi_device *)" to "void remove(struct acpi_device *)"
- *       somewhere around kernel 5.9+.
- *    2. sparse_keymap_free() no longer exists; keymap teardown is now
- *       handled automatically (devm-managed) by sparse_keymap_setup().
- *  No other logic was changed.
+ *    1. acpi_driver.ops.remove changed from returning int to void (~5.9+).
+ *    2. sparse_keymap_free() no longer exists (keymap is devm-managed).
+ *
+ *  --- Ported 2026-12 to a platform driver by mjdeiter (v1.1) ---
+ *  Linux 7.3 removed struct acpi_driver / acpi_bus_register_driver(), so the
+ *  v1.0 source no longer builds. The kernel already creates a platform device
+ *  for the MAT001F/MAT0020 ACPI node, so this version binds to it through
+ *  .acpi_match_table and installs the ACPI notify handler itself.
+ *  The input device name, key map and netlink events are unchanged, so the
+ *  action daemon works with either version. Requires kernel 6.6 or newer
+ *  (acpi_dev_install_notify_handler); for older kernels use repo commit c5673f5.
  */
 
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/init.h>
 #include <linux/types.h>
-#include <linux/ctype.h>
-#include <linux/seq_file.h>
-#include <linux/uaccess.h>
 #include <linux/slab.h>
+#include <linux/version.h>
 #include <linux/acpi.h>
-#include <acpi/acpi_bus.h>
-#include <acpi/acpi_drivers.h>
+#include <linux/platform_device.h>
 #include <linux/input.h>
 #include <linux/input/sparse-keymap.h>
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
+#error "panasonic-hbtn v1.1 needs kernel 6.6+; use the v1.0 source (repo commit c5673f5) on older kernels"
+#endif
 
 MODULE_AUTHOR("Heiher");
 MODULE_DESCRIPTION("ACPI Tablet Button driver for Panasonic CF-18/19 laptops");
 MODULE_LICENSE("GPL");
+MODULE_VERSION("1.1");
 
-/* Define ACPI PATHs */
 #define METHOD_HBTN_QUERY   "HINF"
 #define HBTN_NOTIFY         0x80
 
 #define ACPI_PCC_DRIVER_NAME    "Panasonic Tablet Button Support"
-#define ACPI_PCC_DEVICE_NAME    "TabletButton"
 #define ACPI_PCC_CLASS          "pcc"
-
-#define ACPI_PCC_INPUT_PHYS    "panasonic/hbtn0"
-
-static int acpi_pcc_hbtn_add(struct acpi_device *device);
-static void acpi_pcc_hbtn_remove(struct acpi_device *device);
-static void acpi_pcc_hbtn_notify(struct acpi_device *device, u32 event);
+#define ACPI_PCC_INPUT_PHYS     "panasonic/hbtn0"
 
 static const struct acpi_device_id pcc_device_ids[] = {
-    { "MAT001F", 0},
-    { "MAT0020", 0},
-    { "", 0},
+    { "MAT001F", 0 },
+    { "MAT0020", 0 },
+    { "", 0 },
 };
 MODULE_DEVICE_TABLE(acpi, pcc_device_ids);
 
-static struct acpi_driver acpi_pcc_driver = {
-    .name =     ACPI_PCC_DRIVER_NAME,
-    .class =    ACPI_PCC_CLASS,
-    .ids =        pcc_device_ids,
-    .ops =        {
-                .add =       acpi_pcc_hbtn_add,
-                .remove =    acpi_pcc_hbtn_remove,
-                .notify =    acpi_pcc_hbtn_notify,
-            },
-};
-
 static const struct key_entry panasonic_keymap[] = {
     { KE_KEY, 0x0, { KEY_RESERVED } },
-    { KE_KEY, 0x4, { KEY_SCREENLOCK } }, /* Security (Ctrl+Alt+Del on Windows) */
-    { KE_KEY, 0x6, { KEY_DIRECTION } }, /* Screen rotate */
-    { KE_KEY, 0x8, { KEY_ENTER } }, /* Enter */
-    { KE_KEY, 0xA, { KEY_KEYBOARD } }, /* Input Panel / soft keyboard */
+    { KE_KEY, 0x4, { KEY_SCREENLOCK } },
+    { KE_KEY, 0x6, { KEY_DIRECTION } },
+    { KE_KEY, 0x8, { KEY_ENTER } },
+    { KE_KEY, 0xA, { KEY_KEYBOARD } },
     { KE_END, 0 }
 };
 
 struct pcc_acpi {
-    acpi_handle        handle;
-    struct acpi_device    *device;
+    acpi_handle         handle;
+    struct acpi_device  *device;
     struct input_dev    *input_dev;
 };
-
-/* hbtn input device driver */
 
 static void acpi_pcc_generate_keyinput(struct pcc_acpi *pcc)
 {
     struct input_dev *hotk_input_dev = pcc->input_dev;
-    int rc;
+    acpi_status rc;
     unsigned long long result;
-    struct key_entry *ke = NULL;
+    struct key_entry *ke;
 
-    rc = acpi_evaluate_integer(pcc->handle, METHOD_HBTN_QUERY,
-                   NULL, &result);
-    if (!ACPI_SUCCESS(rc)) {
-        ACPI_DEBUG_PRINT((ACPI_DB_ERROR,
-                 "error getting hbtn status\n"));
+    rc = acpi_evaluate_integer(pcc->handle, METHOD_HBTN_QUERY, NULL, &result);
+    if (ACPI_FAILURE(rc)) {
+        dev_dbg(&pcc->device->dev, "error getting hbtn status\n");
         return;
     }
 
-    acpi_bus_generate_netlink_event(pcc->device->pnp.device_class,
-				dev_name(&pcc->device->dev), HBTN_NOTIFY, result);
+    acpi_bus_generate_netlink_event(ACPI_PCC_CLASS, dev_name(&pcc->device->dev),
+                                    HBTN_NOTIFY, result);
 
     ke = sparse_keymap_entry_from_scancode(hotk_input_dev, result & 0xe);
     if (!ke) {
-        ACPI_DEBUG_PRINT((ACPI_DB_ERROR,
-                  "Unknown hbtn event: %d\n", result));
+        dev_dbg(&pcc->device->dev, "unknown hbtn event: %llu\n", result);
         return;
     }
 
-    sparse_keymap_report_entry(hotk_input_dev, ke,
-                (result & 0x1) ? 0 : 1, false);
+    sparse_keymap_report_entry(hotk_input_dev, ke, (result & 0x1) ? 0 : 1, false);
 }
 
-static void acpi_pcc_hbtn_notify(struct acpi_device *device, u32 event)
+static void acpi_pcc_hbtn_notify(acpi_handle handle, u32 event, void *data)
 {
-    struct pcc_acpi *pcc = acpi_driver_data(device);
+    struct pcc_acpi *pcc = data;
 
-    switch (event) {
-    case HBTN_NOTIFY:
+    if (event == HBTN_NOTIFY)
         acpi_pcc_generate_keyinput(pcc);
-        break;
-    default:
-        /* nothing to do */
-        break;
-    }
 }
 
 static int acpi_pcc_init_input(struct pcc_acpi *pcc)
@@ -145,11 +116,8 @@ static int acpi_pcc_init_input(struct pcc_acpi *pcc)
     int error;
 
     input_dev = input_allocate_device();
-    if (!input_dev) {
-        ACPI_DEBUG_PRINT((ACPI_DB_ERROR,
-                  "Couldn't allocate input device for hbtn"));
+    if (!input_dev)
         return -ENOMEM;
-    }
 
     input_dev->name = ACPI_PCC_DRIVER_NAME;
     input_dev->phys = ACPI_PCC_INPUT_PHYS;
@@ -159,107 +127,74 @@ static int acpi_pcc_init_input(struct pcc_acpi *pcc)
     input_dev->id.version = 0x0100;
 
     error = sparse_keymap_setup(input_dev, panasonic_keymap, NULL);
-    if (error) {
-        ACPI_DEBUG_PRINT((ACPI_DB_ERROR,
-                  "Unable to setup input device keymap\n"));
+    if (error)
         goto err_free_dev;
-    }
 
     error = input_register_device(input_dev);
-    if (error) {
-        ACPI_DEBUG_PRINT((ACPI_DB_ERROR,
-                  "Unable to register input device\n"));
+    if (error)
         goto err_free_dev;
-    }
 
     pcc->input_dev = input_dev;
     return 0;
 
- err_free_dev:
+err_free_dev:
     input_free_device(input_dev);
     return error;
 }
 
-static void acpi_pcc_destroy_input(struct pcc_acpi *pcc)
+static int acpi_pcc_hbtn_probe(struct platform_device *pdev)
 {
-    input_unregister_device(pcc->input_dev);
-    /*
-     * No need to input_free_device() since core input API refcounts
-     * and free()s the device.
-     */
-}
-
-/* kernel module interface */
-
-static int acpi_pcc_hbtn_add(struct acpi_device *device)
-{
+    struct acpi_device *adev = ACPI_COMPANION(&pdev->dev);
     struct pcc_acpi *pcc;
     int result;
 
-    if (!device)
-        return -EINVAL;
+    if (!adev)
+        return -ENODEV;
 
-    pcc = kzalloc(sizeof(struct pcc_acpi), GFP_KERNEL);
-    if (!pcc) {
-        ACPI_DEBUG_PRINT((ACPI_DB_ERROR,
-                  "Couldn't allocate mem for pcc"));
+    pcc = devm_kzalloc(&pdev->dev, sizeof(*pcc), GFP_KERNEL);
+    if (!pcc)
         return -ENOMEM;
-    }
 
-    pcc->device = device;
-    pcc->handle = device->handle;
-    device->driver_data = pcc;
-    strcpy(acpi_device_name(device), ACPI_PCC_DEVICE_NAME);
-    strcpy(acpi_device_class(device), ACPI_PCC_CLASS);
+    pcc->device = adev;
+    pcc->handle = adev->handle;
+    platform_set_drvdata(pdev, pcc);
 
     result = acpi_pcc_init_input(pcc);
     if (result) {
-        ACPI_DEBUG_PRINT((ACPI_DB_ERROR,
-                  "Error installing keyinput handler\n"));
-        goto out_hbtn;
+        dev_err(&pdev->dev, "error installing keyinput handler\n");
+        return result;
     }
 
-    return 0;
-
-out_hbtn:
-    kfree(pcc);
-
-    return result;
-}
-
-static int __init acpi_pcc_init(void)
-{
-    int result = 0;
-
-    if (acpi_disabled)
-        return -ENODEV;
-
-    result = acpi_bus_register_driver(&acpi_pcc_driver);
-    if (result < 0) {
-        ACPI_DEBUG_PRINT((ACPI_DB_ERROR,
-                  "Error registering hbtn driver\n"));
-        return -ENODEV;
+    result = acpi_dev_install_notify_handler(adev, ACPI_DEVICE_NOTIFY,
+                                             acpi_pcc_hbtn_notify, pcc);
+    if (result) {
+        dev_err(&pdev->dev, "error installing notify handler\n");
+        input_unregister_device(pcc->input_dev);
+        return result;
     }
 
     return 0;
 }
 
-static void acpi_pcc_hbtn_remove(struct acpi_device *device)
+static void acpi_pcc_hbtn_remove(struct platform_device *pdev)
 {
-    struct pcc_acpi *pcc = acpi_driver_data(device);
+    struct pcc_acpi *pcc = platform_get_drvdata(pdev);
 
-    if (!device || !pcc)
-        return;
-
-    acpi_pcc_destroy_input(pcc);
-
-    kfree(pcc);
+    acpi_dev_remove_notify_handler(pcc->device, ACPI_DEVICE_NOTIFY,
+                                   acpi_pcc_hbtn_notify);
+    input_unregister_device(pcc->input_dev);
 }
 
-static void __exit acpi_pcc_exit(void)
-{
-    acpi_bus_unregister_driver(&acpi_pcc_driver);
-}
-
-module_init(acpi_pcc_init);
-module_exit(acpi_pcc_exit);
+static struct platform_driver acpi_pcc_driver = {
+    .probe  = acpi_pcc_hbtn_probe,
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
+    .remove_new = acpi_pcc_hbtn_remove,
+#else
+    .remove = acpi_pcc_hbtn_remove,
+#endif
+    .driver = {
+        .name             = "panasonic-hbtn",
+        .acpi_match_table = pcc_device_ids,
+    },
+};
+module_platform_driver(acpi_pcc_driver);

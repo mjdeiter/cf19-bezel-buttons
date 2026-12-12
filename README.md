@@ -1,12 +1,21 @@
-# CF-19 Front Bezel Buttons on Linux (Artix/OpenRC, kernel 6.18)
+# CF-19 Front Bezel Buttons on Linux (Artix/OpenRC, kernel 6.6 to 7.3+)
 
 Getting the four extra front-bezel buttons working on a Panasonic
 Toughbook CF-19 (brightness already worked out of the box via the
 mainline `panasonic_laptop` driver -- this covers the other four:
 **Security/lock**, **Rotate**, **Enter**, and **Input Panel**).
 
-Tested on: Artix Linux (OpenRC), kernel `6.18.9-artix1-2`, Openbox WM.
-Should generalize to any distro/kernel with minor path adjustments.
+Tested on: Artix Linux (OpenRC), kernels `6.18.9-artix1-2` (v1.0) and
+`7.3.8-artix1-1` (v1.1), LXQt/Openbox. Should generalize to any distro
+with minor path adjustments.
+
+> **Kernel 7.3 broke v1.0 (Dec 2026).** Linux 7.3 removed the old
+> `struct acpi_driver` interface the original driver was built on, so the
+> DKMS rebuild fails on the kernel upgrade and the buttons stop working.
+> The driver in this repo is now **v1.1**, ported to a platform driver.
+> It needs kernel 6.6 or newer. If you installed v1.0, see
+> [Upgrading from v1.0](#upgrading-from-v10). For kernels older than 6.6,
+> use the v1.0 source from commit `c5673f5`.
 
 ## TL;DR
 
@@ -17,8 +26,9 @@ Should generalize to any distro/kernel with minor path adjustments.
    why they silently do nothing.
 2. [Heiher's `panasonic-hbtn` driver](https://github.com/hevz/panasonic-hbtn)
    (2012, GPLv2) targets exactly that ACPI device. It needed two small
-   patches to build against a modern (6.x) kernel -- see
-   [`driver/panasonic-hbtn.c`](driver/panasonic-hbtn.c) and the diff below.
+   patches to build against 6.x kernels, and then a port to a platform
+   driver for 7.3+ -- see [`driver/panasonic-hbtn.c`](driver/panasonic-hbtn.c)
+   and the notes below.
 3. Once loaded, the driver exposes a normal `/dev/input/eventX` device
    generating real key events (`KEY_SCREENLOCK`, `KEY_DIRECTION`,
    `KEY_ENTER`, `KEY_KEYBOARD`) -- but nothing *acts* on them yet.
@@ -61,11 +71,11 @@ your distro's DKMS pacman/dpkg hooks, no manual intervention needed.
 
 ```bash
 sudo pacman -S dkms          # or apt install dkms, etc.
-sudo mkdir -p /usr/src/panasonic-hbtn-1.0
-sudo cp driver/panasonic-hbtn.c dkms/dkms.conf dkms/Makefile /usr/src/panasonic-hbtn-1.0/
-sudo dkms add -m panasonic-hbtn -v 1.0
-sudo dkms build -m panasonic-hbtn -v 1.0
-sudo dkms install -m panasonic-hbtn -v 1.0
+sudo mkdir -p /usr/src/panasonic-hbtn-1.1
+sudo cp driver/panasonic-hbtn.c dkms/dkms.conf dkms/Makefile /usr/src/panasonic-hbtn-1.1/
+sudo dkms add -m panasonic-hbtn -v 1.1
+sudo dkms build -m panasonic-hbtn -v 1.1
+sudo dkms install -m panasonic-hbtn -v 1.1
 sudo modprobe panasonic-hbtn
 ```
 
@@ -78,6 +88,28 @@ ls /usr/share/libalpm/hooks/ | grep dkms
 # Debian/Ubuntu: dkms installs a kernel postinst hook automatically,
 # check /etc/kernel/postinst.d/dkms
 ```
+
+### Upgrading from v1.0
+
+If you installed v1.0 through DKMS, the kernel 7.3 upgrade will have
+printed something like `dkms install --no-depmod panasonic-hbtn/1.0 -k 7.3.x exited 10`
+and the buttons will be dead after reboot. Swap it for v1.1 (works on
+the kernel you're running now too, as long as it's 6.6+):
+
+```bash
+sudo dkms remove panasonic-hbtn/1.0 --all
+sudo rm -rf /usr/src/panasonic-hbtn-1.0
+sudo mkdir -p /usr/src/panasonic-hbtn-1.1
+sudo cp driver/panasonic-hbtn.c dkms/dkms.conf dkms/Makefile /usr/src/panasonic-hbtn-1.1/
+sudo dkms add -m panasonic-hbtn -v 1.1
+sudo dkms build -m panasonic-hbtn -v 1.1
+sudo dkms install -m panasonic-hbtn -v 1.1
+sudo modprobe -r panasonic_hbtn; sudo modprobe panasonic_hbtn
+sudo rc-service panasonic-hbtn-daemon restart   # or: systemctl restart ...
+```
+
+The input device name and key codes are the same, so the daemon doesn't
+need any changes.
 
 If you already did the plain-install method from an earlier version
 of this guide, clean it up first so there isn't a stale duplicate:
@@ -93,9 +125,27 @@ managed properly.
 
 ## Building the driver
 
+### v1.1: kernel 7.3 and newer
+
+Linux 7.3 dropped `struct acpi_driver` and `acpi_bus_register_driver()`
+completely, so v1.0 fails with errors like
+`storage size of 'acpi_pcc_driver' isn't known` and
+`implicit declaration of function 'acpi_bus_register_driver'`.
+
+The kernel already creates a platform device for the `MAT001F` ACPI
+node (`/sys/bus/platform/devices/MAT001F:00`), so v1.1 is a
+`platform_driver` that matches it through `.acpi_match_table`, gets the
+ACPI companion in `probe()`, and installs the notify handler itself with
+`acpi_dev_install_notify_handler()`. The two `strcpy()` calls that set
+the ACPI device's name and class were dropped (those fields are gone in
+7.3 and they were cosmetic anyway). Everything the daemon depends on is
+unchanged: same input device name, same key map, same netlink events.
+
+### v1.0: the original 6.x patches
+
 The original 2012 source doesn't compile as-is against a modern
-kernel. Two mechanical fixes were needed (both already applied in
-[`driver/panasonic-hbtn.c`](driver/panasonic-hbtn.c) in this repo):
+kernel. Two mechanical fixes were needed for 6.x (v1.1 builds on top
+of these):
 
 ```diff
 - static int acpi_pcc_hbtn_remove(struct acpi_device *device)
@@ -125,8 +175,10 @@ sudo insmod panasonic-hbtn.ko   # temporary, test before installing
 
 Verify it bound correctly:
 ```bash
-readlink -f /sys/bus/acpi/devices/MAT001F:00/driver
-# should print: /sys/bus/acpi/drivers/Panasonic Tablet Button Support
+readlink -f /sys/bus/platform/devices/MAT001F:00/driver
+# v1.1 should print: /sys/bus/platform/drivers/panasonic-hbtn
+# (v1.0 bound the ACPI device instead:
+#  /sys/bus/acpi/devices/MAT001F:00/driver -> .../Panasonic Tablet Button Support)
 ```
 
 Verify events actually fire (find the right event number from
@@ -251,6 +303,12 @@ has five elements total:
 | Enter | - | this project (`KEY_ENTER`) |
 | Rotation | rotate arrows | this project (`KEY_DIRECTION`) |
 | Security | padlock/shield (Ctrl+Alt+Del on Windows) | this project (`KEY_SCREENLOCK`) |
+
+## See also
+
+- [cf19-wifi-rfkill-fix](https://github.com/mjdeiter/cf19-wifi-rfkill-fix):
+  if you put a newer Wi-Fi card in a CF-19 and it comes up hard-blocked
+  on every boot until you flip the wireless switch, that repo fixes it.
 
 ## Credits
 
